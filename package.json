@@ -1,0 +1,9 @@
+{
+  "name": "@aerobeat/vendor-stripe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Stripe payments for AeroBeat: implements the BillingProvider seam.",
+  "exports": { ".": "./src/index.js" },
+  "scripts": { "test": "node scripts/run-tests.js" }
+}
