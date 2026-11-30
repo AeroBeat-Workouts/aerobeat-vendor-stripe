@@ -13,3 +13,9 @@ It never sets tiers; the service decides what entitlement means (and never demot
 admin). Account: Gambit Games LLC; product "AeroBeat Premium", $5/month. Keys and the
 webhook secret live in AWS Secrets Manager (`aerobeat-stripe` live,
 `aerobeat-stripe-test` sandbox).
+
+## License
+
+The code is [MIT](LICENSE), Copyright (c) 2026 Gambit Games LLC.
+
+AeroBeat, the AeroBeat logo and AeroBeat art are trademarks of Gambit Games LLC. The open-source license covers the code only and grants no right to use the AeroBeat name or branding; forks must use a different name.

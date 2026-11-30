@@ -1,6 +1,7 @@
 {
   "name": "@aerobeat/vendor-stripe",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "description": "Stripe payments for AeroBeat: implements the BillingProvider seam.",
