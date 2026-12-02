@@ -20,11 +20,11 @@ const ENTITLED = new Set(["active", "trialing", "past_due"]);
  * @param {{secretKey: string, webhookSecret: string, priceId: string, siteUrl?: string, fetch?: typeof globalThis.fetch, now?: () => number}} o
  */
 export function createStripeBillingProvider({ secretKey, webhookSecret, priceId, siteUrl = "https://www.aerobeat-workouts.com", fetch = globalThis.fetch, now = Date.now }) {
-  /** @param {string} path @param {Record<string, string>} [form] */
-  async function call(path, form) {
+  /** @param {string} path @param {Record<string, string>} [form] @param {string} [idempotencyKey] */
+  async function call(path, form, idempotencyKey) {
     const res = await fetch(`${API}${path}`, {
       method: form ? "POST" : "GET",
-      headers: { authorization: `Bearer ${secretKey}`, ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
+      headers: { authorization: `Bearer ${secretKey}`, ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}), ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}) },
       body: form ? new URLSearchParams(form).toString() : undefined,
     });
     const body = /** @type {any} */ (await res.json());
@@ -40,8 +40,11 @@ export function createStripeBillingProvider({ secretKey, webhookSecret, priceId,
   }
 
   return {
-    /** @param {{athleteId: string, email?: string, billingRef?: string}} athlete */
-    async checkout(athlete) {
+    /**
+     * @param {{athleteId: string, email?: string, billingRef?: string}} athlete
+     * @param {{trialDays?: number}} [opts]  trialDays: a referred friend's free first month.
+     */
+    async checkout(athlete, opts = {}) {
       const billingRef = await customerFor(athlete);
       const session = await call("/checkout/sessions", {
         mode: "subscription",
@@ -50,11 +53,48 @@ export function createStripeBillingProvider({ secretKey, webhookSecret, priceId,
         "line_items[0][price]": priceId,
         "line_items[0][quantity]": "1",
         "subscription_data[metadata][athlete]": athlete.athleteId,
+        ...(opts.trialDays ? { "subscription_data[trial_period_days]": String(opts.trialDays) } : {}),
         allow_promotion_codes: "true",
         success_url: `${siteUrl}/?billing=success`,
         cancel_url: `${siteUrl}/?billing=cancelled`,
       });
       return { url: /** @type {string} */ (session.url), billingRef };
+    },
+
+    /** The athlete's Stripe customer, created if missing (referral credits for free inviters). */
+    ensureCustomer: customerFor,
+
+    /**
+     * Facts the referral rules need, from Stripe itself: latest subscription status, the first
+     * invoice that took money, whether any charge was refunded or disputed, and card
+     * fingerprints (self-referral check).
+     * @param {string} customer
+     */
+    async referralFacts(customer) {
+      const subs = (await call(`/subscriptions?customer=${encodeURIComponent(customer)}&status=all&limit=10`)).data ?? [];
+      const invoices = ((await call(`/invoices?customer=${encodeURIComponent(customer)}&status=paid&limit=100`)).data ?? [])
+        .filter((/** @type {any} */ i) => i.amount_paid > 0)
+        .sort((/** @type {any} */ a, /** @type {any} */ b) => (a.status_transitions?.paid_at ?? a.created) - (b.status_transitions?.paid_at ?? b.created));
+      const charges = (await call(`/charges?customer=${encodeURIComponent(customer)}&limit=100`)).data ?? [];
+      const latest = subs.sort((/** @type {any} */ a, /** @type {any} */ b) => b.created - a.created)[0];
+      const first = invoices[0];
+      return {
+        subscriptionStatus: latest?.status ?? null,
+        everSubscribed: subs.length > 0,
+        firstPaidAt: first ? (first.status_transitions?.paid_at ?? first.created) * 1000 : null,
+        refundedOrDisputed: charges.some((/** @type {any} */ c) => c.amount_refunded > 0 || c.refunded || c.disputed),
+        cardFingerprints: [...new Set(charges.map((/** @type {any} */ c) => c.payment_method_details?.card?.fingerprint).filter(Boolean))],
+      };
+    },
+
+    /**
+     * Customer balance adjustment: negative cents is a credit (applied to the next invoice),
+     * positive a debit (reversal). Idempotent by key, so a retry never pays twice.
+     * @param {string} customer @param {number} cents @param {string} key @param {string} description
+     */
+    async adjustBalance(customer, cents, key, description) {
+      const t = await call(`/customers/${encodeURIComponent(customer)}/balance_transactions`, { amount: String(cents), currency: "usd", description }, key);
+      return { id: /** @type {string} */ (t.id) };
     },
 
     /** @param {{billingRef?: string}} athlete */
