@@ -2,7 +2,7 @@
 // Stripe payments for AeroBeat. Implements the service's BillingProvider seam.
 //
 // Works in AeroBeat athlete ids only; it never sets tiers. The service decides what an
-// entitlement means. Plain fetch, no SDK: four calls.
+// entitlement means. Plain fetch, no SDK.
 //
 // - checkout: Stripe-hosted payment page. The athlete id rides on the Checkout Session
 //   (client_reference_id) and the subscription (metadata.athlete).
@@ -20,10 +20,10 @@ const ENTITLED = new Set(["active", "trialing", "past_due"]);
  * @param {{secretKey: string, webhookSecret: string, priceId: string, siteUrl?: string, fetch?: typeof globalThis.fetch, now?: () => number}} o
  */
 export function createStripeBillingProvider({ secretKey, webhookSecret, priceId, siteUrl = "https://www.aerobeat-workouts.com", fetch = globalThis.fetch, now = Date.now }) {
-  /** @param {string} path @param {Record<string, string>} [form] @param {string} [idempotencyKey] */
-  async function call(path, form, idempotencyKey) {
+  /** @param {string} path @param {Record<string, string>} [form] @param {string} [idempotencyKey] @param {string} [method] */
+  async function call(path, form, idempotencyKey, method = form ? "POST" : "GET") {
     const res = await fetch(`${API}${path}`, {
-      method: form ? "POST" : "GET",
+      method,
       headers: { authorization: `Bearer ${secretKey}`, ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}), ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}) },
       body: form ? new URLSearchParams(form).toString() : undefined,
     });
@@ -95,6 +95,65 @@ export function createStripeBillingProvider({ secretKey, webhookSecret, priceId,
     async adjustBalance(customer, cents, key, description) {
       const t = await call(`/customers/${encodeURIComponent(customer)}/balance_transactions`, { amount: String(cents), currency: "usd", description }, key);
       return { id: /** @type {string} */ (t.id) };
+    },
+
+    /**
+     * Cancel only unambiguously owned AeroBeat subscriptions, without invoicing or
+     * proration. Identity and billingRef must come from the authenticated server account.
+     * No customer discovery/creation or legacy identity translation is performed.
+     * Skipped ids are intentionally not asserted canceled: foreign, untagged,
+     * conflicting legacy tags, mixed prices, or incomplete item lists stay untouched.
+     * @param {{athleteId: string, billingRef?: string}} athlete
+     * @returns {Promise<{canceledSubscriptionIds: string[], alreadyCanceledSubscriptionIds: string[], skippedSubscriptionIds: string[]}>}
+     */
+    async cancelAccount(athlete) {
+      if (typeof athlete?.athleteId !== "string" || !athlete.athleteId) {
+        throw Object.assign(new Error("account cancellation requires an athlete id"), { code: "invalid_request" });
+      }
+      const result = { canceledSubscriptionIds: [], alreadyCanceledSubscriptionIds: [], skippedSubscriptionIds: [] };
+      if (!athlete.billingRef) return result;
+      if (typeof athlete.billingRef !== "string" || typeof priceId !== "string" || !priceId) {
+        throw Object.assign(new Error("account cancellation requires existing customer and configured price"), { code: "internal" });
+      }
+      const fail = () => { throw Object.assign(new Error("payments: invalid subscription response"), { code: "internal" }); };
+      // Read all pages before mutations so cancelling cannot disturb list traversal.
+      const subscriptions = [];
+      const seen = new Set();
+      let cursor;
+      do {
+        const query = new URLSearchParams({ customer: athlete.billingRef, status: "all", limit: "100", ...(cursor ? { starting_after: cursor } : {}) });
+        const page = await call(`/subscriptions?${query}`);
+        if (!Array.isArray(page.data) || typeof page.has_more !== "boolean") fail();
+        for (const sub of page.data) {
+          if (typeof sub?.id !== "string" || !sub.id || seen.has(sub.id)) fail();
+          seen.add(sub.id);
+          subscriptions.push(sub);
+        }
+        if (!page.has_more) break;
+        if (!page.data.length) fail();
+        cursor = page.data.at(-1).id;
+      } while (true);
+      for (const sub of subscriptions) {
+        const customer = typeof sub.customer === "string" ? sub.customer : sub.customer?.id;
+        const owner = sub.metadata?.athlete ?? sub.metadata?.sub;
+        const conflictingLegacyOwner = sub.metadata?.athlete != null && sub.metadata?.sub != null && sub.metadata.athlete !== sub.metadata.sub;
+        const items = sub.items?.data;
+        // Mixed-product or incompletely expanded item lists are not safe to cancel.
+        const onlyAeroBeat = Array.isArray(items) && items.length > 0 && sub.items.has_more === false && items.every(item => (typeof item.price === "string" ? item.price : item.price?.id) === priceId);
+        if (customer !== athlete.billingRef || owner !== athlete.athleteId || conflictingLegacyOwner || !onlyAeroBeat) {
+          result.skippedSubscriptionIds.push(sub.id);
+          continue;
+        }
+        if (sub.status === "canceled") {
+          result.alreadyCanceledSubscriptionIds.push(sub.id);
+          continue;
+        }
+        // Stripe DELETE parameters explicitly suppress a final invoice and proration.
+        const canceled = await call(`/subscriptions/${encodeURIComponent(sub.id)}?invoice_now=false&prorate=false`, undefined, undefined, "DELETE");
+        if (canceled.id !== sub.id || canceled.status !== "canceled") fail();
+        result.canceledSubscriptionIds.push(sub.id);
+      }
+      return result;
     },
 
     /** @param {{billingRef?: string}} athlete */
