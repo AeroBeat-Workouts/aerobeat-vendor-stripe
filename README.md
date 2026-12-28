@@ -7,7 +7,18 @@ Stripe payments for AeroBeat. Implements the `BillingProvider` seam from
   customer id to store as the athlete's `billingRef`.
 - `portal(athlete)`: Stripe-hosted page to cancel or change card.
 - `interpret(rawBody, signature)`: verifies a webhook (HMAC, 5-minute window) and
-  reports `{athleteId, entitled}`.
+  reports `{athleteId, entitled, event, subscription?}`. `entitled` is `null` for
+  `customer.subscription.created` (facts only, no tier change). `subscription` carries
+  `{subscriptionId, status, currentPeriodEnd (ISO), cancelAtPeriodEnd, priceId, eventAt}`
+  for `customer.subscription.created|updated|deleted`, and only `subscriptionId` for
+  `checkout.session.completed`. The period end is read from the subscription items
+  (API 2025-03-31.basil and later) or the top level (older webhook API versions).
+  `cancelAtPeriodEnd` is true for `cancel_at_period_end` or a set `cancel_at`
+  (flexible billing mode portal cancels).
+
+Webhook events to enable on the Stripe endpoint: `checkout.session.completed`,
+`customer.subscription.created`, `customer.subscription.updated`,
+`customer.subscription.deleted`.
 
 It never sets tiers; the service decides what entitlement means (and never demotes an
 admin). Account: Gambit Games LLC; product "AeroBeat Premium", $5/month. Keys and the

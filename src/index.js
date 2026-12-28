@@ -8,13 +8,46 @@
 //   (client_reference_id) and the subscription (metadata.athlete).
 // - portal: Stripe-hosted page to cancel or change card.
 // - interpret: verify a webhook signature (HMAC, 5-minute window) and report whether the
-//   athlete is now entitled to the paid plan.
+//   athlete is now entitled to the paid plan, plus subscription facts to store
+//   (id, status, current period end, cancel-at-period-end, price).
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 const API = "https://api.stripe.com/v1";
 // past_due: Stripe is still retrying the card, so access continues meanwhile.
 const ENTITLED = new Set(["active", "trialing", "past_due"]);
+
+/**
+ * Subscription facts the athlete can see about their own plan (ids stay server-side).
+ * @typedef {{subscriptionId: string, status?: string | null, currentPeriodEnd?: string | null, cancelAtPeriodEnd?: boolean, priceId?: string | null, eventAt: number | null}} SubscriptionFacts
+ */
+
+/** @param {unknown} v Stripe expandable field: id string or object. */
+const idOf = (v) => (typeof v === "string" && v ? v : typeof (/** @type {any} */ (v)?.id) === "string" ? /** @type {any} */ (v).id : null);
+/** @param {unknown} s Unix seconds -> ISO, else null. */
+const iso = (s) => (typeof s === "number" && Number.isFinite(s) && s > 0 ? new Date(s * 1000).toISOString() : null);
+
+/**
+ * From a Stripe Subscription object. Since API 2025-03-31.basil the billing period lives
+ * on each item, older versions keep it top-level; the webhook endpoint's API version
+ * decides which shape arrives, so read both. A portal cancel in flexible billing mode
+ * sets only `cancel_at` (never after the period end), so either flag means "ends at
+ * currentPeriodEnd".
+ * @param {any} sub
+ * @returns {Omit<SubscriptionFacts, "eventAt">}
+ */
+function subscriptionFacts(sub) {
+  const items = Array.isArray(sub.items?.data) ? sub.items.data : [];
+  const itemEnds = items.map((/** @type {any} */ i) => i?.current_period_end).filter((/** @type {unknown} */ e) => typeof e === "number" && Number.isFinite(e));
+  const end = typeof sub.current_period_end === "number" ? sub.current_period_end : itemEnds.length ? Math.max(...itemEnds) : null;
+  return {
+    subscriptionId: sub.id,
+    status: typeof sub.status === "string" ? sub.status : null,
+    currentPeriodEnd: iso(end),
+    cancelAtPeriodEnd: sub.status !== "canceled" && (sub.cancel_at_period_end === true || (typeof sub.cancel_at === "number" && sub.cancel_at > 0)),
+    priceId: idOf(items[0]?.price) ?? idOf(sub.plan) ?? null,
+  };
+}
 
 /**
  * @param {{secretKey: string, webhookSecret: string, priceId: string, siteUrl?: string, fetch?: typeof globalThis.fetch, now?: () => number}} o
@@ -166,7 +199,9 @@ export function createStripeBillingProvider({ secretKey, webhookSecret, priceId,
     /**
      * @param {Uint8Array | string} rawBody exact bytes Stripe sent
      * @param {string | undefined} signature `Stripe-Signature` header
-     * @returns {{athleteId: string, entitled: boolean, event: string} | null}
+     * @returns {{athleteId: string, entitled: boolean | null, event: string, subscription?: SubscriptionFacts} | null}
+     *   entitled null: no tier change (customer.subscription.created).
+     *   subscription: facts to store on the athlete; checkout carries only the id.
      */
     interpret(rawBody, signature) {
       const raw = typeof rawBody === "string" ? rawBody : Buffer.from(rawBody).toString("utf8");
@@ -181,14 +216,20 @@ export function createStripeBillingProvider({ secretKey, webhookSecret, priceId,
 
       const event = JSON.parse(raw);
       const obj = event.data?.object ?? {};
+      const eventAt = Number.isFinite(event.created) ? event.created : null;
       if (event.type === "checkout.session.completed") {
-        return obj.client_reference_id && obj.mode === "subscription" ? { athleteId: obj.client_reference_id, entitled: true, event: event.type } : null;
+        if (!obj.client_reference_id || obj.mode !== "subscription") return null;
+        const subscriptionId = idOf(obj.subscription);
+        return { athleteId: obj.client_reference_id, entitled: true, event: event.type,
+          ...(subscriptionId ? { subscription: { subscriptionId, eventAt } } : {}) };
       }
-      if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
+      if (event.type === "customer.subscription.created" || event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
         // `sub` is the key used before AeroBeat-owned athlete ids (same value for migrated athletes).
         const athleteId = obj.metadata?.athlete ?? obj.metadata?.sub;
         if (!athleteId) return null;
-        return { athleteId, entitled: event.type === "customer.subscription.updated" && ENTITLED.has(obj.status), event: event.type };
+        // Tier behaviour predates `created`: it records facts only; checkout grants access.
+        const entitled = event.type === "customer.subscription.created" ? null : event.type === "customer.subscription.updated" && ENTITLED.has(obj.status);
+        return { athleteId, entitled, event: event.type, ...(typeof obj.id === "string" && obj.id ? { subscription: { ...subscriptionFacts(obj), eventAt } } : {}) };
       }
       return null;
     },
