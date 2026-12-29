@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { suite, test } from "../scripts/run-tests.js";
 import { createHmac } from "node:crypto";
-import { createStripeBillingProvider } from "../src/index.js";
+import { createStripeBillingProvider, safeReturnPath } from "../src/index.js";
 
 const SECRET = "whsec_test";
 /** @type {Array<{path: string, form: string, key?: string}>} */ const calls = [];
@@ -77,4 +77,25 @@ test("balance adjustment carries an idempotency key", async () => {
   calls.length = 0;
   assert.deepEqual(await stripe.adjustBalance("cus_1", -500, "referral-x", "Free month"), { id: "cbtxn_1" });
   assert.equal(calls[0].key, "referral-x"); assert.match(calls[0].form, /amount=-500/);
+});
+
+test("returnPath: only a same-site path is used; anything else returns to the site root", async () => {
+  const form = async (/** @type {string} */ path, /** @type {() => Promise<unknown>} */ run) => {
+    calls.length = 0; await run();
+    return new URLSearchParams(calls.find((c) => c.path === path)?.form ?? "");
+  };
+  const site = "https://www.aerobeat-workouts.com";
+  let f = await form("/checkout/sessions", () => stripe.checkout({ athleteId: "ath-1", billingRef: "cus_1" }, { returnPath: "/play/index.html" }));
+  assert.deepEqual([f.get("success_url"), f.get("cancel_url")], [`${site}/play/index.html?billing=success`, `${site}/play/index.html?billing=cancelled`]);
+  f = await form("/billing_portal/sessions", () => stripe.portal({ billingRef: "cus_1" }, { returnPath: "/play/" }));
+  assert.equal(f.get("return_url"), `${site}/play/?billing=portal`);
+  for (const bad of ["//evil.com", "/../x", "https://evil.com", "evil.com", "/a//b", "/x?y=1", "/x#y", "/\\evil.com", "/" + "a".repeat(201), "", 7, null, undefined]) {
+    assert.equal(safeReturnPath(bad), null, String(bad));
+    f = await form("/checkout/sessions", () => stripe.checkout({ athleteId: "ath-1", billingRef: "cus_1" }, { returnPath: /** @type {any} */ (bad) }));
+    assert.deepEqual([f.get("success_url"), f.get("cancel_url")], [`${site}/?billing=success`, `${site}/?billing=cancelled`], `checkout ${String(bad)}`);
+    f = await form("/billing_portal/sessions", () => stripe.portal({ billingRef: "cus_1" }, { returnPath: /** @type {any} */ (bad) }));
+    assert.equal(f.get("return_url"), `${site}/`, `portal ${String(bad)}`);
+  }
+  f = await form("/billing_portal/sessions", () => stripe.portal({ billingRef: "cus_1" }));
+  assert.equal(f.get("return_url"), `${site}/`, "missing returnPath keeps the root");
 });
