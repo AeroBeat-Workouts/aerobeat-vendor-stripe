@@ -7,6 +7,9 @@
 // - checkout: Stripe-hosted payment page. The athlete id rides on the Checkout Session
 //   (client_reference_id) and the subscription (metadata.athlete).
 // - portal: Stripe-hosted page to cancel or change card.
+// - returnPath (checkout, portal): optional same-site path the athlete returns to, e.g. the
+//   game. Only a plain path is accepted and it is always appended to siteUrl, so it can never
+//   name another host; anything else returns to the site root.
 // - interpret: verify a webhook signature (HMAC, 5-minute window) and report whether the
 //   athlete is now entitled to the paid plan, plus subscription facts to store
 //   (id, status, current period end, cancel-at-period-end, price).
@@ -16,6 +19,11 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 const API = "https://api.stripe.com/v1";
 // past_due: Stripe is still retrying the card, so access continues meanwhile.
 const ENTITLED = new Set(["active", "trialing", "past_due"]);
+
+/** A same-site return path, or null (use the site root) for anything else. @param {unknown} p */
+export function safeReturnPath(p) {
+  return typeof p === "string" && /^\/[A-Za-z0-9._\/-]{0,200}$/.test(p) && !p.includes("//") && !p.includes("..") ? p : null;
+}
 
 /**
  * Subscription facts the athlete can see about their own plan (ids stay server-side).
@@ -75,10 +83,12 @@ export function createStripeBillingProvider({ secretKey, webhookSecret, priceId,
   return {
     /**
      * @param {{athleteId: string, email?: string, billingRef?: string}} athlete
-     * @param {{trialDays?: number}} [opts]  trialDays: a referred friend's free first month.
+     * @param {{trialDays?: number, returnPath?: string}} [opts]  trialDays: a referred friend's free first month.
+     *   returnPath: same-site path to return to (see safeReturnPath); default the site root.
      */
     async checkout(athlete, opts = {}) {
       const billingRef = await customerFor(athlete);
+      const back = `${siteUrl}${safeReturnPath(opts.returnPath) ?? "/"}`;
       const session = await call("/checkout/sessions", {
         mode: "subscription",
         customer: billingRef,
@@ -88,8 +98,8 @@ export function createStripeBillingProvider({ secretKey, webhookSecret, priceId,
         "subscription_data[metadata][athlete]": athlete.athleteId,
         ...(opts.trialDays ? { "subscription_data[trial_period_days]": String(opts.trialDays) } : {}),
         allow_promotion_codes: "true",
-        success_url: `${siteUrl}/?billing=success`,
-        cancel_url: `${siteUrl}/?billing=cancelled`,
+        success_url: `${back}?billing=success`,
+        cancel_url: `${back}?billing=cancelled`,
       });
       return { url: /** @type {string} */ (session.url), billingRef };
     },
@@ -189,10 +199,13 @@ export function createStripeBillingProvider({ secretKey, webhookSecret, priceId,
       return result;
     },
 
-    /** @param {{billingRef?: string}} athlete */
-    async portal(athlete) {
+    /** @param {{billingRef?: string}} athlete @param {{returnPath?: string}} [opts] */
+    async portal(athlete, opts = {}) {
       if (!athlete.billingRef) throw Object.assign(new Error("no subscription to manage"), { code: "provider_not_found" });
-      const session = await call("/billing_portal/sessions", { customer: athlete.billingRef, return_url: `${siteUrl}/` });
+      const path = safeReturnPath(opts.returnPath);
+      // Without a valid path the portal returns to the plain site root, as before.
+      const return_url = path ? `${siteUrl}${path}?billing=portal` : `${siteUrl}/`;
+      const session = await call("/billing_portal/sessions", { customer: athlete.billingRef, return_url });
       return { url: /** @type {string} */ (session.url) };
     },
 
